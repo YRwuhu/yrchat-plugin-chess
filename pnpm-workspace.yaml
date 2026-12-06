@@ -1,0 +1,5 @@
+allowBuilds:
+  esbuild: true
+minimumReleaseAgeExclude:
+  - '@yrchat/plugin-sdk@0.1.1'
+  - '@yrchat/plugin-vite@0.1.2'

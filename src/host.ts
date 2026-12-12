@@ -6,15 +6,36 @@ import {
   legalViews,
   moveUci,
   pickAiMove,
+  previewInCheck,
   PreviewGame,
   sideToColor,
   squareName,
   startPosition,
   toSanView,
 } from './preview_engine';
+import type { PreviewMove, PreviewPosition } from './preview_engine';
 import type { ChessSnapshot, Difficulty, PieceView, Side } from './types';
 
 const PLUGIN_ID = 'dev.yrchat.chess';
+
+/** The piece a move removes from the board, resolved before it is applied. */
+function capturedByMove(
+  position: PreviewPosition,
+  move: PreviewMove,
+): { type: string; color: 'white' | 'black' } | null {
+  const direct = position.squares[move.to];
+  if (direct) {
+    return { type: direct.type, color: direct.color === 'w' ? 'white' : 'black' };
+  }
+  if (move.enPassant) {
+    const mover = position.squares[move.from];
+    const pawn = position.squares[move.to + (mover?.color === 'w' ? -8 : 8)];
+    if (pawn) {
+      return { type: pawn.type, color: pawn.color === 'w' ? 'white' : 'black' };
+    }
+  }
+  return null;
+}
 
 /** Builds the same `ChessSnapshot` shape the Rust core returns, from the
  * lightweight preview engine. Only used by `pnpm dev`. */
@@ -33,22 +54,28 @@ function snapshotFromGame(game: PreviewGame): ChessSnapshot {
   }
   const { status, winner } = describeStatus(position, game.resigned);
   const turn = position.turn === 'w' ? 'white' : 'black';
-  const userTurn = status === 'playing' && turn === (game.userColor === 'w' ? 'white' : 'black');
-  const last = game.history.at(-1);
+  const userSide = game.userColor === 'w' ? 'white' : 'black';
+  const userTurn = status === 'playing' && turn === userSide;
+  const captured: { white: string[]; black: string[] } = { white: [], black: [] };
+  for (const move of game.history) {
+    if (move.captured) captured[move.captured.color].push(move.captured.type);
+  }
   const message = (() => {
-    if (status === 'resigned') return `${winner === (game.userColor === 'w' ? 'white' : 'black') ? '对手' : '你'}认输`;
-    if (status === 'checkmate') return `${winner === (game.userColor === 'w' ? 'white' : 'black') ? '你' : '对手'}将死获胜`;
+    if (status === 'resigned') {
+      return game.resigned === game.userColor ? '你认输，对手获胜' : '对手认输，你获胜';
+    }
+    if (status === 'checkmate') return `${winner === userSide ? '你' : '对手'}将死获胜`;
     if (status === 'stalemate' || status === 'draw') return '和棋';
-    return last ? `最后一手 ${last.san}` : '白方先行';
+    return `轮到${userTurn ? '你' : '对手'}走棋`;
   })();
   return {
     board,
     turn,
-    user_color: game.userColor === 'w' ? 'white' : 'black',
+    user_color: userSide,
     fen: '',
     legal_moves: userTurn ? legalViews(position) : [],
     last_move: game.lastMove,
-    in_check: false,
+    in_check: previewInCheck(position, position.turn),
     status,
     winner,
     moves: game.history.map((move, index) => ({
@@ -57,7 +84,7 @@ function snapshotFromGame(game: PreviewGame): ChessSnapshot {
       ply: index + 1,
       by: move.by,
     })),
-    captured: { white: [], black: [] },
+    captured,
     message,
     character_comment: game.characterComment,
     character_emotion: game.characterEmotion,
@@ -65,7 +92,7 @@ function snapshotFromGame(game: PreviewGame): ChessSnapshot {
     difficulty: game.difficulty,
     ply: game.history.length,
     ai_to_move: status === 'playing' && !userTurn,
-    can_undo: game.history.length > 0,
+    can_undo: game.history.some((move) => move.by === 'you') || game.resigned !== null,
   };
 }
 
@@ -76,8 +103,9 @@ function applyAiReply(game: PreviewGame) {
   if (!aiMove) return;
   const san = toSanView(game.position, aiMove);
   const uci = moveUci(game.position, aiMove);
+  const captured = capturedByMove(game.position, aiMove);
   game.position = applyPreviewMove(game.position, aiMove);
-  game.history.push({ san, uci, by: 'ai' });
+  game.history.push({ san, uci, by: 'ai', captured });
   game.lastMove = { from: squareName(aiMove.from), to: squareName(aiMove.to) };
   game.characterComment = '这一步，就当陪你练练。';
   game.characterEmotion = '正常';
@@ -116,8 +144,9 @@ function invokeMock<T>(operation: string, payload: Record<string, unknown>): T {
     const move = findMoveByUci(preview.position, String(payload.uci));
     if (!move) throw new Error('非法走法');
     const san = toSanView(preview.position, move);
+    const captured = capturedByMove(preview.position, move);
     preview.position = applyPreviewMove(preview.position, move);
-    preview.history.push({ san, uci: String(payload.uci), by: 'you' });
+    preview.history.push({ san, uci: String(payload.uci), by: 'you', captured });
     preview.lastMove = { from: squareName(move.from), to: squareName(move.to) };
     return snapshotFromGame(preview) as T;
   }
@@ -132,8 +161,12 @@ function invokeMock<T>(operation: string, payload: Record<string, unknown>): T {
     return { uci: pick.uci, san: pick.san, why: '开发预览的示例建议。' } as T;
   }
   if (operation === 'undo') {
-    // Mirror the Rust core: remove the trailing half-move, then keep removing
-    // until it is the human's turn again (their move plus the AI reply).
+    // Mirror the Rust core: a take-back needs one of the human's own moves or
+    // a resignation to lift, then it removes the trailing half-move and keeps
+    // removing until it is the human's turn again.
+    if (!preview.history.some((move) => move.by === 'you') && preview.resigned === null) {
+      throw new Error('没有可以撤销的走法');
+    }
     preview.history.pop();
     while (preview.history.length && preview.history.at(-1)?.by === 'ai') preview.history.pop();
     preview.position = startPosition();

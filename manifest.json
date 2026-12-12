@@ -2,7 +2,7 @@
   "id": "dev.yrchat.chess",
   "name": "国际象棋",
   "description": "与 YRChat 角色对弈国际象棋，每一步走子与临场点评都由 AI 决策。",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "api_version": 1,
   "kind": "app",
   "engines": { "yrchat": ">=0.5.1 <1.0.0" },

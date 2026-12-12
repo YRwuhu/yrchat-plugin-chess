@@ -1,12 +1,13 @@
 import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactDOM from 'react-dom/client';
 import {
-  Crown, Flag, HelpCircle, LogOut, Play, RotateCcw, Sparkles, Undo2,
+  Crown, Flag, HelpCircle, LogOut, Play, RefreshCw, RotateCcw, Sparkles, Undo2,
 } from 'lucide-react';
 import { closePluginWindow, invokePlugin, publishDialogMessage } from './host';
 import type {
   CharacterProfile, ChessSnapshot, Difficulty, HintResult, LegalMoveView, Side,
 } from './types';
+import './theme.css';
 import './styles.css';
 
 // Cburnett chess pieces (CC BY-SA 3.0). Vite inlines these small SVGs.
@@ -37,9 +38,15 @@ const DIFFICULTY_LABELS: Record<Difficulty, string> = {
   master: '高手',
 };
 
-const PIECE_GLYPH: Record<string, string> = {
-  P: '♟', N: '♞', B: '♝', R: '♜', Q: '♛', K: '♚',
-};
+const MATERIAL_VALUES: Record<string, number> = { P: 1, N: 3, B: 3, R: 5, Q: 9 };
+
+const SCORE_STORAGE_KEY = 'yrchat.chess.score.v1';
+
+interface Score {
+  wins: number;
+  draws: number;
+  losses: number;
+}
 
 type Pending = 'starting' | 'moving' | 'ai' | 'hinting' | 'undoing' | 'resigning' | null;
 
@@ -61,6 +68,51 @@ function friendlyError(reason: unknown): string {
   return message.replace(/^Error:\s*/, '');
 }
 
+function loadScore(): Score {
+  try {
+    const raw = window.localStorage.getItem(SCORE_STORAGE_KEY);
+    if (!raw) return { wins: 0, draws: 0, losses: 0 };
+    const parsed = JSON.parse(raw) as Partial<Score>;
+    return {
+      wins: Number(parsed.wins) || 0,
+      draws: Number(parsed.draws) || 0,
+      losses: Number(parsed.losses) || 0,
+    };
+  } catch {
+    return { wins: 0, draws: 0, losses: 0 };
+  }
+}
+
+/** Castling notation is data; the move list shows plain Chinese instead. */
+function formatSan(san: string): string {
+  if (san === 'O-O' || san.startsWith('O-O+') || san.startsWith('O-O#')) return san.replace('O-O', '短易位');
+  if (san === 'O-O-O' || san.startsWith('O-O-O+') || san.startsWith('O-O-O#')) return san.replace('O-O-O', '长易位');
+  return san;
+}
+
+function buildPgn(snapshot: ChessSnapshot, opponentName: string): string {
+  const userIsWhite = snapshot.user_color === 'white';
+  const result = snapshot.status === 'playing'
+    ? '*'
+    : snapshot.winner === 'white'
+      ? '1-0'
+      : snapshot.winner === 'black'
+        ? '0-1'
+        : '1/2-1/2';
+  const headers = [
+    '[Event "YRChat 国际象棋"]',
+    `[White "${userIsWhite ? '你' : opponentName}"]`,
+    `[Black "${userIsWhite ? opponentName : '你'}"]`,
+    `[Result "${result}"]`,
+  ];
+  const body: string[] = [];
+  snapshot.moves.forEach((move, index) => {
+    body.push(index % 2 === 0 ? `${Math.floor(index / 2) + 1}. ${move.san}` : move.san);
+  });
+  if (result !== '*') body.push(result);
+  return `${headers.join('\n')}\n\n${body.join(' ')}`.trim();
+}
+
 function PieceImage({ color, piece, faint = false }: { color: Side; piece: string; faint?: boolean }) {
   const src = PIECE_IMAGES[`${color}_${piece}`];
   return <img className={`cg-piece${faint ? ' faint' : ''}`} src={src} alt={`${color === 'white' ? '白' : '黑'}${piece}`} draggable={false} />;
@@ -68,7 +120,7 @@ function PieceImage({ color, piece, faint = false }: { color: Side; piece: strin
 
 function CapturedRow({ pieces, color }: { pieces: string[]; color: Side }) {
   if (pieces.length === 0) {
-    return <span className="cg-captured-empty">—</span>;
+    return <span className="cg-captured-row" />;
   }
   return (
     <div className="cg-captured-row">
@@ -87,6 +139,11 @@ export default function ChessApp() {
   const [error, setError] = useState('');
   const [hint, setHint] = useState<HintResult | null>(null);
   const [characterImage, setCharacterImage] = useState('');
+  const [characterName, setCharacterName] = useState('YRChat');
+  const [flipOverride, setFlipOverride] = useState<boolean | null>(null);
+  const [confirmResign, setConfirmResign] = useState(false);
+  const [score, setScore] = useState<Score>(loadScore);
+  const [copied, setCopied] = useState(false);
 
   const [difficulty, setDifficulty] = useState<Difficulty>('club');
   const [userColor, setUserColor] = useState<Side>('white');
@@ -94,8 +151,11 @@ export default function ChessApp() {
   const profileRef = useRef<CharacterProfile | null>(null);
   const pendingRef = useRef<Pending>(null);
   const mountedRef = useRef(true);
-  const gameVersionRef = useRef(0);
+  const gameSeqRef = useRef(0);
+  const scoredKeyRef = useRef('');
   const aiLockRef = useRef(false);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
 
   const setPendingAction = useCallback((next: Pending) => {
     pendingRef.current = next;
@@ -107,6 +167,7 @@ export default function ChessApp() {
       const profile = await invokePlugin<CharacterProfile>('profile', { emotion: emotion || '正常' });
       if (!mountedRef.current) return;
       if (!emotion) profileRef.current = profile;
+      if (profile.name) setCharacterName(profile.name);
       if (profile.avatar?.data_url) setCharacterImage(profile.avatar.data_url);
     } catch (reason) {
       // Missing avatar is non-fatal; the panel falls back to a glyph.
@@ -121,6 +182,20 @@ export default function ChessApp() {
     setSelected(null);
     if (next.character_emotion && next.character_emotion !== '正常') {
       void loadProfile(next.character_emotion);
+    }
+    if (profileRef.current?.name) setCharacterName(profileRef.current.name);
+    if (next.status !== 'playing') {
+      // Each finished game scores exactly once, even when the same terminal
+      // snapshot arrives again after a resume or a refresh.
+      const key = `${gameSeqRef.current}:${next.status}`;
+      if (scoredKeyRef.current !== key) {
+        scoredKeyRef.current = key;
+        setScore((previous) => {
+          if (next.winner === null) return { ...previous, draws: previous.draws + 1 };
+          if (next.winner === next.user_color) return { ...previous, wins: previous.wins + 1 };
+          return { ...previous, losses: previous.losses + 1 };
+        });
+      }
     }
   }, [loadProfile]);
 
@@ -143,7 +218,7 @@ export default function ChessApp() {
       publishBanter(next);
       return next;
     } catch (reason) {
-      if (mountedRef.current) setError(`AI 走子失败：${friendlyError(reason)}`);
+      if (mountedRef.current) setError(`对手走子失败：${friendlyError(reason)}`);
       return current;
     } finally {
       aiLockRef.current = false;
@@ -167,8 +242,9 @@ export default function ChessApp() {
     setPendingAction('starting');
     setError('');
     setHint(null);
+    setFlipOverride(null);
     try {
-      gameVersionRef.current += 1;
+      gameSeqRef.current += 1;
       const seed = crypto.getRandomValues(new Uint32Array(2));
       const next = await invokePlugin<ChessSnapshot>('start_game', {
         userColor: color,
@@ -193,7 +269,7 @@ export default function ChessApp() {
 
   const submitMove = useCallback(async (uci: string) => {
     if (!snapshot || pendingRef.current) return;
-    const version = gameVersionRef.current;
+    const version = gameSeqRef.current;
     setPendingAction('moving');
     setError('');
     setHint(null);
@@ -202,7 +278,7 @@ export default function ChessApp() {
         uci,
         expectedPly: snapshot.ply,
       });
-      if (version !== gameVersionRef.current || !mountedRef.current) return;
+      if (version !== gameSeqRef.current || !mountedRef.current) return;
       applySnapshot(next);
       if (next.ai_to_move) {
         await runAiTurn(next);
@@ -310,17 +386,19 @@ export default function ChessApp() {
     setHint(null);
     try {
       const next = await invokePlugin<ChessSnapshot>('undo');
-      if (mountedRef.current) applySnapshot(next);
+      if (!mountedRef.current) return;
+      applySnapshot(next);
+      // A take-back can hand the turn back to the opponent; never stall there.
+      if (next.ai_to_move) await runAiTurn(next);
     } catch (reason) {
       if (mountedRef.current) setError(friendlyError(reason));
     } finally {
       setPendingAction(null);
     }
-  }, [applySnapshot, setPendingAction, snapshot]);
+  }, [applySnapshot, runAiTurn, setPendingAction, snapshot]);
 
   const resign = useCallback(async () => {
     if (!snapshot || pendingRef.current || snapshot.status !== 'playing') return;
-    if (!window.confirm('确定要认输吗？')) return;
     setPendingAction('resigning');
     setError('');
     try {
@@ -330,8 +408,45 @@ export default function ChessApp() {
       if (mountedRef.current) setError(friendlyError(reason));
     } finally {
       setPendingAction(null);
+      if (mountedRef.current) setConfirmResign(false);
     }
   }, [applySnapshot, setPendingAction, snapshot]);
+
+  const copyPgn = useCallback(async () => {
+    if (!snapshot) return;
+    const pgn = buildPgn(snapshot, characterName);
+    let copiedOk = false;
+    try {
+      await navigator.clipboard.writeText(pgn);
+      copiedOk = true;
+    } catch {
+      // Older WebView builds lack the async clipboard API; fall back to a
+      // hidden textarea plus the legacy copy command.
+      const area = document.createElement('textarea');
+      area.value = pgn;
+      area.setAttribute('readonly', '');
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.appendChild(area);
+      area.select();
+      try {
+        copiedOk = document.execCommand('copy');
+      } finally {
+        document.body.removeChild(area);
+      }
+    }
+    if (!mountedRef.current) return;
+    if (!copiedOk) {
+      setError('复制棋谱失败，请稍后重试');
+      return;
+    }
+    setCopied(true);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      if (mountedRef.current) setCopied(false);
+    }, 1600);
+  }, [characterName, snapshot]);
 
   const closeWindow = useCallback(async () => {
     try {
@@ -347,6 +462,11 @@ export default function ChessApp() {
       try {
         const existing = await invokePlugin<ChessSnapshot>('get_state');
         if (mountedRef.current && existing) {
+          // A game that was already over before this window opened has been
+          // scored already; do not count it a second time.
+          if (existing.status !== 'playing') {
+            scoredKeyRef.current = `${gameSeqRef.current}:${existing.status}`;
+          }
           applySnapshot(existing);
           void loadProfile();
         }
@@ -356,10 +476,25 @@ export default function ChessApp() {
     })();
     return () => {
       mountedRef.current = false;
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
     };
   }, [applySnapshot, loadProfile]);
 
-  const flipped = snapshot?.user_color === 'black';
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SCORE_STORAGE_KEY, JSON.stringify(score));
+    } catch (reason) {
+      console.warn('Unable to persist the chess score', reason);
+    }
+  }, [score]);
+
+  useEffect(() => {
+    const node = listRef.current;
+    if (node) node.scrollTop = node.scrollHeight;
+  }, [snapshot?.ply]);
+
+  const opponentName = characterName || 'YRChat';
+  const flipped = flipOverride ?? (snapshot ? snapshot.user_color === 'black' : false);
   const displayFiles = useMemo(() => (flipped ? [...FILES].reverse() : FILES), [flipped]);
   const displayRanks = useMemo(
     () => (flipped ? [...RANK_LABELS].reverse() : RANK_LABELS),
@@ -404,89 +539,97 @@ export default function ChessApp() {
     return set;
   }, [selected, snapshot]);
 
+  const material = useMemo(() => {
+    const totals: Record<Side, number> = { white: 0, black: 0 };
+    (snapshot?.board ?? []).forEach((cell) => {
+      totals[cell.color] += MATERIAL_VALUES[cell.piece] ?? 0;
+    });
+    return totals;
+  }, [snapshot]);
+
   const userTurn = !!snapshot && snapshot.status === 'playing'
     && snapshot.turn === snapshot.user_color && pending === null;
 
   const statusOver = snapshot ? snapshot.status !== 'playing' : false;
-  const winnerLabel = snapshot?.winner ? (snapshot.winner === snapshot.user_color ? '你' : 'AI') : '';
 
   const movePairs = useMemo(() => {
     const rows: { no: number; white?: string; black?: string }[] = [];
     const moves = snapshot?.moves ?? [];
-    const whiteMoves = moves.filter((move) => {
-      const whiteFirst = snapshot?.user_color === 'white';
-      return (move.by === 'you') === whiteFirst;
-    });
-    const blackMoves = moves.filter((move) => !whiteMoves.includes(move));
-    for (let index = 0; index < Math.max(whiteMoves.length, blackMoves.length); index += 1) {
-      rows.push({
-        no: index + 1,
-        white: whiteMoves[index]?.san,
-        black: blackMoves[index]?.san,
-      });
+    for (let i = 0; i < moves.length; i += 2) {
+      rows.push({ no: Math.floor(i / 2) + 1, white: moves[i]?.san, black: moves[i + 1]?.san });
     }
     return rows;
   }, [snapshot]);
 
   if (!snapshot) {
     return (
-      <main className="cg-app cg-welcome">
-        <button className="cg-icon-button cg-exit" type="button" onClick={() => void closeWindow()} aria-label="关闭">
-          <LogOut size={17} aria-hidden="true" />
-        </button>
-        <div className="cg-welcome-card">
-          <div className="cg-kicker">YRChat · 对弈</div>
-          <h1>国际象棋</h1>
-          <p className="cg-welcome-sub">与 YRChat 角色对坐棋枰，每一步都由 AI 亲手决定。</p>
-
-          <div className="cg-setup-group">
-            <span className="cg-setup-label">执子</span>
-            <div className="cg-segmented">
-              <button
-                type="button"
-                className={userColor === 'white' ? 'active' : ''}
-                onClick={() => setUserColor('white')}
-              >
-                <PieceImage color="white" piece="K" /> 执白先行
-              </button>
-              <button
-                type="button"
-                className={userColor === 'black' ? 'active' : ''}
-                onClick={() => setUserColor('black')}
-              >
-                <PieceImage color="black" piece="K" /> 执黑后行
-              </button>
-            </div>
+      <main className="yr-app cg-app">
+        <header className="yr-header">
+          <div className="yr-title">
+            <h1>国际象棋</h1>
+            <span className="yr-subtitle">与 {opponentName} 对弈</span>
           </div>
+          <div className="yr-header-meta">
+            <button className="yr-icon-btn" type="button" onClick={() => void closeWindow()} aria-label="关闭">
+              <LogOut size={17} aria-hidden="true" />
+            </button>
+          </div>
+        </header>
 
-          <div className="cg-setup-group">
-            <span className="cg-setup-label">对手棋力</span>
-            <div className="cg-segmented">
-              {(['casual', 'club', 'master'] as Difficulty[]).map((level) => (
+        <section className="cg-welcome-body">
+          <div className="yr-panel cg-welcome-card">
+            <h2>国际象棋</h2>
+            <p className="cg-welcome-sub">与 {opponentName} 角色对坐棋枰，每一步都由对手亲手决定。</p>
+
+            <div className="cg-setup-group">
+              <span className="cg-setup-label">执子</span>
+              <div className="yr-segmented">
                 <button
-                  key={level}
                   type="button"
-                  className={difficulty === level ? 'active' : ''}
-                  onClick={() => setDifficulty(level)}
+                  className={userColor === 'white' ? 'active' : ''}
+                  onClick={() => setUserColor('white')}
                 >
-                  {DIFFICULTY_LABELS[level]}
+                  <PieceImage color="white" piece="K" /> 执白先行
                 </button>
-              ))}
+                <button
+                  type="button"
+                  className={userColor === 'black' ? 'active' : ''}
+                  onClick={() => setUserColor('black')}
+                >
+                  <PieceImage color="black" piece="K" /> 执黑后行
+                </button>
+              </div>
             </div>
-          </div>
 
-          <button
-            className="cg-primary cg-start"
-            type="button"
-            onClick={() => void startGame(userColor, difficulty)}
-            disabled={pending === 'starting'}
-          >
-            <Play size={18} fill="currentColor" aria-hidden="true" />
-            <span>{pending === 'starting' ? '正在摆子…' : '开始对局'}</span>
-          </button>
-          {error && <div className="cg-error" role="alert">{error}</div>}
-        </div>
-        <p className="cg-credit">棋子素材：Cburnett（CC BY-SA 3.0）</p>
+            <div className="cg-setup-group">
+              <span className="cg-setup-label">对手棋力</span>
+              <div className="yr-segmented">
+                {(['casual', 'club', 'master'] as Difficulty[]).map((level) => (
+                  <button
+                    key={level}
+                    type="button"
+                    className={difficulty === level ? 'active' : ''}
+                    onClick={() => setDifficulty(level)}
+                  >
+                    {DIFFICULTY_LABELS[level]}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <button
+              className="yr-btn primary block"
+              type="button"
+              onClick={() => void startGame(userColor, difficulty)}
+              disabled={pending === 'starting'}
+            >
+              <Play size={16} fill="currentColor" aria-hidden="true" />
+              <span>{pending === 'starting' ? '正在摆子…' : '开始对局'}</span>
+            </button>
+            {error && <div className="yr-error" role="alert">{error}</div>}
+          </div>
+        </section>
+        <p className="cg-credit">棋子素材 Cburnett 创作，采用知识共享署名许可</p>
       </main>
     );
   }
@@ -496,19 +639,28 @@ export default function ChessApp() {
   const capturedByAi = snapshot.user_color === 'white' ? snapshot.captured.white : snapshot.captured.black;
   const capturedByUser = snapshot.user_color === 'white' ? snapshot.captured.black : snapshot.captured.white;
   const aiColor: Side = snapshot.user_color === 'white' ? 'black' : 'white';
+  const aiAdvantage = material[aiColor] - material[snapshot.user_color];
+  const userAdvantage = -aiAdvantage;
 
   return (
-    <main className="cg-app">
-      <header className="cg-header">
-        <div className="cg-title">
-          <span className="cg-kicker">YRChat · 对弈</span>
+    <main className="yr-app cg-app">
+      <header className="yr-header">
+        <div className="yr-title">
           <h1>国际象棋</h1>
+          <span className="yr-subtitle">与 {opponentName} 对弈</span>
         </div>
-        <div className="cg-header-meta">
-          <span className={`cg-status-pill ${snapshot.in_check && !statusOver ? 'check' : ''}`}>
-            {statusOver ? (snapshot.status === 'resigned' ? '已认输' : '本局结束') : snapshot.message}
+        <div className="yr-header-meta">
+          <div className="yr-score">
+            <span className="yr-score-item">胜 <b>{score.wins}</b></span>
+            <span className="yr-score-item">平 <b>{score.draws}</b></span>
+            <span className="yr-score-item">负 <b>{score.losses}</b></span>
+          </div>
+          <span className={`yr-pill${snapshot.in_check && !statusOver ? ' warn' : ''}`}>
+            {statusOver
+              ? (snapshot.status === 'resigned' ? '已认输' : '本局结束')
+              : snapshot.in_check ? '将军' : snapshot.message}
           </span>
-          <button className="cg-icon-button" type="button" onClick={() => void closeWindow()} aria-label="关闭">
+          <button className="yr-icon-btn" type="button" onClick={() => void closeWindow()} aria-label="关闭">
             <LogOut size={17} aria-hidden="true" />
           </button>
         </div>
@@ -516,78 +668,96 @@ export default function ChessApp() {
 
       <section className="cg-body">
         <div className="cg-board-column">
-          <div className="cg-captured-bar">
-            <span className="cg-side-dot black" aria-hidden="true" />
-            <CapturedRow pieces={capturedByAi} color={aiColor} />
-            <span className="cg-captured-label">{snapshot.difficulty && DIFFICULTY_LABELS[snapshot.difficulty]}</span>
-          </div>
-
           <div className="cg-board-wrap">
-            <div className="cg-board" role="grid" aria-label="棋盘">
-              {displayRanks.map((rank, rankIndex) => (
-                displayFiles.map((file, fileIndex) => {
-                  const square = `${file}${rank}`;
-                  const cell = boardMap.get(square);
-                  // Standard board: a1 is a dark square, h1 is light, so a
-                  // square is dark when (file index + rank) is odd.
-                  const dark = (FILES.indexOf(file) + Number(rank)) % 2 === 1;
-                  const isSelected = selected === square;
-                  const isTarget = targets.has(square);
-                  const isCapture = isTarget && !!cell;
-                  const isLast = snapshot.last_move
-                    && (snapshot.last_move.from === square || snapshot.last_move.to === square);
-                  const isHint = hintSquares.has(square);
-                  const isCastleRook = castleRooks.has(square);
-                  const isCheckedKing = snapshot.in_check && cell?.piece === 'K'
-                    && cell.color === snapshot.turn && !statusOver;
-                  return (
-                    <button
-                      key={square}
-                      type="button"
-                      role="gridcell"
-                      aria-label={square}
-                      className={[
-                        'cg-square',
-                        dark ? 'dark' : 'light',
-                        isSelected ? 'selected' : '',
-                        isLast ? 'last' : '',
-                        isHint ? 'hint' : '',
-                        isCastleRook ? 'castle-rook' : '',
-                        isCheckedKing ? 'check' : '',
-                      ].join(' ')}
-                      onClick={() => handleSquareClick(square)}
-                      disabled={!!promotion}
-                    >
-                      {fileIndex === 0 && <span className="cg-coord rank">{rank}</span>}
-                      {rankIndex === 7 && <span className="cg-coord file">{file}</span>}
-                      {cell && <PieceImage color={cell.color} piece={cell.piece} />}
-                      {isTarget && !isCapture && <span className="cg-dot" aria-hidden="true" />}
-                      {isCapture && <span className="cg-capture-ring" aria-hidden="true" />}
-                    </button>
-                  );
-                })
-              ))}
-            </div>
-          </div>
+            <div className="cg-board-frame">
+              <div className="cg-player-bar">
+                <span className={`cg-side-dot ${aiColor}`} aria-hidden="true" />
+                <strong className="cg-bar-name">{opponentName}</strong>
+                <CapturedRow pieces={capturedByAi} color={snapshot.user_color} />
+                {aiAdvantage > 0 && <span className="cg-material">+{aiAdvantage}</span>}
+                <span className="cg-bar-label">{DIFFICULTY_LABELS[snapshot.difficulty]}</span>
+                <button
+                  className="yr-icon-btn cg-flip-btn"
+                  type="button"
+                  onClick={() => setFlipOverride(!flipped)}
+                  aria-label="翻转棋盘"
+                >
+                  <RefreshCw size={15} aria-hidden="true" />
+                </button>
+              </div>
 
-          <div className="cg-captured-bar bottom">
-            <span className="cg-side-dot white" aria-hidden="true" />
-            <CapturedRow pieces={capturedByUser} color={snapshot.user_color === 'white' ? 'black' : 'white'} />
-            <span className="cg-captured-label">你</span>
+              <div className="cg-board" role="grid" aria-label="棋盘">
+                {displayRanks.map((rank, rankIndex) => (
+                  displayFiles.map((file, fileIndex) => {
+                    const square = `${file}${rank}`;
+                    const cell = boardMap.get(square);
+                    // Standard board: a1 is a dark square, h1 is light, so a
+                    // square is dark when (file index + rank) is odd.
+                    const dark = (FILES.indexOf(file) + Number(rank)) % 2 === 1;
+                    const isSelected = selected === square;
+                    const isTarget = targets.has(square);
+                    const isCapture = isTarget && !!cell;
+                    const isLast = snapshot.last_move
+                      && (snapshot.last_move.from === square || snapshot.last_move.to === square);
+                    const isHint = hintSquares.has(square);
+                    const isCastleRook = castleRooks.has(square);
+                    const isCheckedKing = snapshot.in_check && cell?.piece === 'K'
+                      && cell.color === snapshot.turn && !statusOver;
+                    return (
+                      <button
+                        key={square}
+                        type="button"
+                        role="gridcell"
+                        aria-label={square}
+                        className={[
+                          'cg-square',
+                          dark ? 'dark' : 'light',
+                          isSelected ? 'selected' : '',
+                          isLast ? 'last' : '',
+                          isHint ? 'hint' : '',
+                          isCastleRook ? 'castle-rook' : '',
+                          isCheckedKing ? 'check' : '',
+                        ].join(' ')}
+                        onClick={() => handleSquareClick(square)}
+                        disabled={!!promotion}
+                      >
+                        {fileIndex === 0 && <span className="cg-coord rank">{rank}</span>}
+                        {rankIndex === 7 && <span className="cg-coord file">{file}</span>}
+                        {cell && <PieceImage color={cell.color} piece={cell.piece} />}
+                        {isTarget && !isCapture && <span className="cg-dot" aria-hidden="true" />}
+                        {isCapture && <span className="cg-capture-ring" aria-hidden="true" />}
+                      </button>
+                    );
+                  })
+                ))}
+              </div>
+
+              <div className="cg-player-bar">
+                <span className={`cg-side-dot ${snapshot.user_color}`} aria-hidden="true" />
+                <strong className="cg-bar-name">你</strong>
+                <CapturedRow pieces={capturedByUser} color={aiColor} />
+                {userAdvantage > 0 && <span className="cg-material">+{userAdvantage}</span>}
+              </div>
+            </div>
           </div>
         </div>
 
-        <aside className="cg-panel">
-          <div className="cg-character-card">
+        <aside className="cg-panel yr-scroll">
+          <div className="yr-panel cg-character-card">
             <div className={`cg-avatar ${characterImage ? 'has-image' : ''}`}>
               {characterImage
                 ? <img src={characterImage} alt="角色头像" />
-                : <span>{profileRef.current?.name?.slice(0, 1) || '棋'}</span>}
+                : <span>{opponentName.slice(0, 1)}</span>}
             </div>
             <div className="cg-character-meta">
-              <strong>{profileRef.current?.name || 'YRChat'}</strong>
+              <strong>{opponentName}</strong>
               <span className={`cg-turn-indicator ${thinking ? 'thinking' : ''}`}>
-                {thinking ? '正在思考…' : statusOver ? '对局结束' : (userTurn ? '轮到你走' : 'AI 待走')}
+                {thinking ? (
+                  <>
+                    对手思考中
+                    <span className="yr-dots" aria-hidden="true"><i /><i /><i /></span>
+                  </>
+                ) : statusOver ? '对局结束' : (userTurn ? '轮到你走' : '对手待走')}
               </span>
             </div>
             {snapshot.character_emotion !== '正常' && (
@@ -596,23 +766,36 @@ export default function ChessApp() {
           </div>
 
           <div className={`cg-comment ${comment ? snapshot.reaction_intensity : 'empty'}`} role="status">
-            {comment || (thinking ? '棋子落下之前，先让我想想……' : '落子吧，我在这儿等你。')}
+            {comment || (thinking ? '让我先想一下' : '我在这里等你。')}
           </div>
 
-          <div className="cg-movelist-card">
-            <div className="cg-movelist-head">
+          <div className="yr-panel cg-movelist-card">
+            <div className="yr-panel-head">
               <span>着法</span>
-              <span className="cg-ply-count">{snapshot.ply} 手</span>
+              <div className="cg-movelist-actions">
+                <span>{snapshot.ply} 手</span>
+                <button
+                  type="button"
+                  className="yr-btn small"
+                  onClick={() => void copyPgn()}
+                  disabled={snapshot.moves.length === 0}
+                >
+                  {copied ? '已复制' : '复制棋谱'}
+                </button>
+              </div>
             </div>
-            <div className="cg-movelist">
+            <div className="cg-movelist yr-scroll" ref={listRef}>
               {movePairs.length === 0 ? (
-                <div className="cg-movelist-empty">尚未落子</div>
+                <div className="yr-empty">尚未落子</div>
               ) : (
                 movePairs.map((row) => (
-                  <div key={row.no} className="cg-move-row">
+                  <div
+                    key={row.no}
+                    className={`cg-move-row${row.no === movePairs.length ? ' current' : ''}`}
+                  >
                     <span className="cg-move-no">{row.no}.</span>
-                    <span className="cg-move-san">{row.white || '…'}</span>
-                    <span className="cg-move-san">{row.black || ''}</span>
+                    <span className="cg-move-san">{row.white ? formatSan(row.white) : ''}</span>
+                    <span className="cg-move-san">{row.black ? formatSan(row.black) : ''}</span>
                   </div>
                 ))
               )}
@@ -622,18 +805,18 @@ export default function ChessApp() {
           <div className="cg-controls">
             {!statusOver ? (
               <>
-                <button type="button" onClick={() => void showHint()} disabled={!userTurn || pending !== null}>
+                <button type="button" className="yr-btn" onClick={() => void showHint()} disabled={!userTurn || pending !== null}>
                   <HelpCircle size={16} aria-hidden="true" />提示
                 </button>
-                <button type="button" onClick={() => void undoMove()} disabled={!snapshot.can_undo || pending !== null}>
+                <button type="button" className="yr-btn" onClick={() => void undoMove()} disabled={!snapshot.can_undo || pending !== null}>
                   <Undo2 size={16} aria-hidden="true" />悔棋
                 </button>
-                <button type="button" className="danger" onClick={() => void resign()} disabled={pending !== null}>
+                <button type="button" className="yr-btn danger" onClick={() => setConfirmResign(true)} disabled={pending !== null}>
                   <Flag size={16} aria-hidden="true" />认输
                 </button>
               </>
             ) : (
-              <button type="button" className="cg-primary" onClick={() => void startGame(userColor, difficulty)} disabled={pending !== null}>
+              <button type="button" className="yr-btn primary" onClick={() => void startGame(userColor, difficulty)} disabled={pending !== null}>
                 <RotateCcw size={16} aria-hidden="true" />再来一局
               </button>
             )}
@@ -641,21 +824,24 @@ export default function ChessApp() {
 
           {hint && !statusOver && (
             <div className="cg-hint-box">
-              <Sparkles size={14} aria-hidden="true" />
-              <span>建议 <b>{hint.san}</b>{hint.why ? ` · ${hint.why}` : ''}</span>
+              <div className="cg-hint-move">
+                <Sparkles size={14} aria-hidden="true" />
+                <span>建议 <b>{formatSan(hint.san)}</b></span>
+              </div>
+              {hint.why && <div className="cg-hint-why">{hint.why}</div>}
             </div>
           )}
           {error && (
             <div className="cg-error-panel">
-              <div className="cg-error" role="alert">{error}</div>
+              <div className="yr-error" role="alert">{error}</div>
               {snapshot.status === 'playing' && snapshot.ai_to_move && (
                 <button
                   type="button"
-                  className="cg-retry"
+                  className="yr-btn small"
                   onClick={() => void runAiTurn(snapshot)}
                   disabled={pending !== null}
                 >
-                  AI 重新思考
+                  对手重新思考
                 </button>
               )}
             </div>
@@ -664,8 +850,8 @@ export default function ChessApp() {
       </section>
 
       {promotion && (
-        <div className="cg-modal" role="dialog" aria-label="选择升变棋子">
-          <div className="cg-promotion-card">
+        <div className="yr-modal" role="dialog" aria-label="选择升变棋子">
+          <div className="yr-modal-card cg-promotion-card">
             <h3>升变为</h3>
             <div className="cg-promotion-options">
               {['q', 'r', 'b', 'n'].map((symbol) => {
@@ -678,31 +864,53 @@ export default function ChessApp() {
                 );
               })}
             </div>
-            <button type="button" className="cg-promotion-cancel" onClick={() => setPromotion(null)}>取消</button>
+            <button type="button" className="yr-btn small" onClick={() => setPromotion(null)}>取消</button>
+          </div>
+        </div>
+      )}
+
+      {confirmResign && !statusOver && (
+        <div className="yr-modal" role="dialog" aria-label="确认认输">
+          <div className="yr-modal-card">
+            <span className="yr-modal-kicker">认输</span>
+            <h2>确定要认输吗？</h2>
+            <p>认输后本局立即结束。</p>
+            <div className="yr-modal-actions">
+              <button type="button" className="yr-btn danger" onClick={() => void resign()} disabled={pending !== null}>认输</button>
+              <button type="button" className="yr-btn" onClick={() => setConfirmResign(false)} disabled={pending !== null}>继续下棋</button>
+            </div>
           </div>
         </div>
       )}
 
       {statusOver && (
-        <div className="cg-modal" role="dialog" aria-label="对局结果">
-          <div className="cg-result-card">
-            <span className="cg-result-kicker">
+        <div className="yr-modal" role="dialog" aria-label="对局结果">
+          <div className="yr-modal-card cg-result-card">
+            <span className="yr-modal-kicker">
               {snapshot.status === 'checkmate' ? '将死' : snapshot.status === 'resigned' ? '认输' : '和棋'}
             </span>
             <h2>
               {snapshot.winner
-                ? (snapshot.winner === snapshot.user_color ? '你赢了！' : `${profileRef.current?.name || 'AI'} 获胜`)
+                ? (snapshot.winner === snapshot.user_color ? '你赢了！' : `${opponentName} 获胜`)
                 : '平局收场'}
             </h2>
             {snapshot.winner && snapshot.winner !== snapshot.user_color && (
               <Crown size={30} className="cg-result-crown" aria-hidden="true" />
             )}
             <p>{snapshot.message}</p>
-            <div className="cg-result-actions">
-              <button type="button" className="cg-primary" onClick={() => void startGame(userColor, difficulty)} disabled={pending !== null}>
+            <div className="yr-modal-actions">
+              <button type="button" className="yr-btn primary" onClick={() => void startGame(userColor, difficulty)} disabled={pending !== null}>
                 <RotateCcw size={16} aria-hidden="true" />再来一局
               </button>
-              <button type="button" onClick={() => void closeWindow()}>结束</button>
+              <button
+                type="button"
+                className="yr-btn"
+                onClick={() => void startGame(snapshot.user_color === 'white' ? 'black' : 'white', difficulty)}
+                disabled={pending !== null}
+              >
+                <RefreshCw size={16} aria-hidden="true" />换边再战
+              </button>
+              <button type="button" className="yr-btn" onClick={() => void closeWindow()} disabled={pending !== null}>结束</button>
             </div>
           </div>
         </div>

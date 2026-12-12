@@ -141,7 +141,12 @@ fn parse_hint(game: &ChessGame, raw: &str) -> Option<(String, String, String)> {
 }
 
 fn sanitize_line(text: &str, limit: usize) -> String {
-    text.replace(['\r', '\n', '"', '“', '”'], " ")
+    let stripped = text.replace(
+        ['\r', '\n', '"', '“', '”', '·', '(', ')', '（', '）'],
+        " ",
+    );
+    let stripped = strip_caps_words(&stripped);
+    stripped
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -151,6 +156,38 @@ fn sanitize_line(text: &str, limit: usize) -> String {
         .collect()
 }
 
+/// Drops runs of two or more consecutive ASCII capitals that form a whole
+/// word, which is how the UI rule bans all-caps English words in generated
+/// lines. A capital run followed by lowercase letters belongs to a mixed-case
+/// word such as a character name, so it is kept; single capitals are kept too
+/// so piece letters survive.
+fn strip_caps_words(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < chars.len() {
+        if !chars[index].is_ascii_uppercase() {
+            out.push(chars[index]);
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < chars.len() && chars[index].is_ascii_uppercase() {
+            index += 1;
+        }
+        let run_len = index - start;
+        let followed_by_lower = chars
+            .get(index)
+            .is_some_and(|ch| ch.is_ascii_lowercase());
+        if run_len >= 2 && !followed_by_lower {
+            // Drop the all-caps word.
+            continue;
+        }
+        out.extend(chars[start..index].iter());
+    }
+    out
+}
+
 fn ai_move_system(difficulty: &str) -> String {
     format!(
         "你正在以当前角色本人的身份与用户对弈国际象棋，棋步与台词都由你决定。{}\
@@ -158,6 +195,7 @@ fn ai_move_system(difficulty: &str) -> String {
          然后再用一句自然、简短的中文说出这步棋的想法或临场吐槽。不得虚构合法着法列表之外的走法，\
          不得代替用户落子，不得改动局面。只输出一个 JSON 对象：\
          {{\"move\":\"合法着法列表中的某个 UCI 走法\",\"comment\":\"一句不超过 30 字的中文台词\",\"emotion\":\"立绘表情名\",\"intensity\":\"subtle|medium|strong\"}}。\
+         台词和理由里不要使用中点、括号，也不要使用全大写的英文单词。\
          不要输出 JSON 之外的任何文字，不要使用代码块。",
         difficulty_guidance(difficulty)
     )
@@ -198,7 +236,7 @@ fn comment_request(
     let scene = game.scene_summary();
     PluginResponse::ai_chat(
         AiChatRequest {
-            system: "你正在以当前角色本人的人格、口癖和说话风格旁观一局正在进行的国际象棋对弈。必须遵循宿主提供的角色设定，不要使用通用旁白或系统口吻；角色设定中与输出格式冲突的要求本次不适用。只输出一个 JSON 对象：{\"comment\":\"一句自然简短的中文点评\",\"emotion\":\"立绘表情名\",\"intensity\":\"subtle|medium|strong\"}。点评要像角色本人临场说出的一句话，不解释规则，不虚构未发生的走法。".to_string(),
+            system: "你正在以当前角色本人的人格、口癖和说话风格旁观一局正在进行的国际象棋对弈。必须遵循宿主提供的角色设定，不要使用通用旁白或系统口吻；角色设定中与输出格式冲突的要求本次不适用。只输出一个 JSON 对象：{\"comment\":\"一句自然简短的中文点评\",\"emotion\":\"立绘表情名\",\"intensity\":\"subtle|medium|strong\"}。点评要像角色本人临场说出的一句话，不解释规则，不虚构未发生的走法。台词和理由里不要使用中点、括号，也不要使用全大写的英文单词。".to_string(),
             user: format!("请点评当前的棋局：\n{scene}"),
             use_character: true,
         },
@@ -223,13 +261,10 @@ fn start_game(state: &mut ChessPlugin, payload: &Value) -> PluginResponse<Contin
         .and_then(Value::as_str)
         .unwrap_or("club")
         .to_string();
-    let seed_high = payload.get("seedHigh").and_then(Value::as_u64).unwrap_or(0);
-    let seed_low = payload.get("seedLow").and_then(Value::as_u64).unwrap_or(0);
-    let seed = if seed_high == 0 && seed_low == 0 {
-        0x5952_4348_4553_53
-    } else {
-        (seed_high << 32) | seed_low
-    };
+    // Older UI builds still send the seed fields; the core no longer needs
+    // them, so they are read and ignored.
+    let _seed_high = payload.get("seedHigh").and_then(Value::as_u64).unwrap_or(0);
+    let _seed_low = payload.get("seedLow").and_then(Value::as_u64).unwrap_or(0);
     let name = payload
         .get("_host")
         .and_then(|host| host.get("characterName"))
@@ -239,7 +274,7 @@ fn start_game(state: &mut ChessPlugin, payload: &Value) -> PluginResponse<Contin
         .trim()
         .to_string();
     state.generation = state.generation.wrapping_add(1).max(1);
-    state.game = Some(ChessGame::new(name, user_color, difficulty, seed));
+    state.game = Some(ChessGame::new(name, user_color, difficulty));
     current_state(state)
 }
 
@@ -278,7 +313,7 @@ fn hint(state: &mut ChessPlugin) -> PluginResponse<Continuation> {
     let ply = game.ply();
     PluginResponse::ai_chat(
         AiChatRequest {
-            system: "你是国际象棋教练。请从给出的合法着法列表中，为用户当前行棋方挑选一步稳健的好棋，并简短说明理由。只输出一个 JSON 对象：{\"move\":\"合法着法列表中的某个 UCI 走法\",\"why\":\"不超过 40 字的中文理由\"}，不要输出 JSON 之外的任何文字。".to_string(),
+            system: "你是国际象棋教练。请从给出的合法着法列表中，为用户当前行棋方挑选一步稳健的好棋，并简短说明理由。只输出一个 JSON 对象：{\"move\":\"合法着法列表中的某个 UCI 走法\",\"why\":\"不超过 40 字的中文理由\"}，台词和理由里不要使用中点、括号，也不要使用全大写的英文单词。不要输出 JSON 之外的任何文字。".to_string(),
             user: format!("请为用户推荐一步棋。\n{}", game.position_brief()),
             use_character: false,
         },
@@ -411,7 +446,7 @@ impl Plugin for ChessPlugin {
                 }
                 if !result.ok {
                     return error(if result.error.is_empty() {
-                        "无法生成 AI 走法".to_string()
+                        "对手没有给出合法走法，请重试".to_string()
                     } else {
                         result.error
                     });
@@ -428,10 +463,9 @@ impl Plugin for ChessPlugin {
                 let (move_uci, reply) = match parse_ai_move(game, raw) {
                     Some(parsed) => parsed,
                     None => {
-                        // Keep the game moving with a deterministic reply, but
-                        // surface a clear error-level comment so the UI can hint
-                        // at a retry instead of silently faking a model move.
-                        return error("AI 没有给出合法走法，请重试");
+                        // The board is left untouched and the UI is told to ask
+                        // the model again, instead of faking a reply.
+                        return error("对手没有给出合法走法，请重试");
                     }
                 };
                 if let Err(reason) = game.play_ai(&move_uci) {
@@ -639,7 +673,10 @@ mod tests {
                 error: String::new(),
             },
         );
-        assert!(matches!(resumed, PluginResponse::Error(_)));
+        let PluginResponse::Error(message) = resumed else {
+            panic!("a reply without a legal move should fail");
+        };
+        assert_eq!(message, "对手没有给出合法走法，请重试");
     }
 
     #[test]
@@ -699,6 +736,15 @@ mod tests {
             plugin.handle("context", Value::Null),
             PluginResponse::Complete(value) if value.is_null()
         ));
+    }
+
+    #[test]
+    fn sanitize_line_removes_banned_characters_and_all_caps_words() {
+        let cleaned = sanitize_line("这步 AI 走得好（真的）· 很妙", 40);
+        assert_eq!(cleaned, "这步 走得好 真的 很妙");
+        assert!(!cleaned.contains("AI"));
+        // Mixed-case names and single piece letters survive.
+        assert_eq!(sanitize_line("YRChat 的 N 走得好", 40), "YRChat 的 N 走得好");
     }
 
     #[test]

@@ -338,7 +338,12 @@ export interface PreviewGame {
   position: PreviewPosition;
   userColor: Color;
   difficulty: Difficulty;
-  history: { san: string; uci: string; by: 'you' | 'ai' }[];
+  history: {
+    san: string;
+    uci: string;
+    by: 'you' | 'ai';
+    captured?: { type: string; color: 'white' | 'black' } | null;
+  }[];
   lastMove: { from: string; to: string } | null;
   characterComment: string | null;
   characterEmotion: string;

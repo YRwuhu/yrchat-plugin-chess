@@ -88,6 +88,8 @@ pub struct MoveRecord {
     pub to: String,
     pub ply: u32,
     pub mover: Color,
+    /// The piece this move removed from the board, resolved before it was played.
+    pub captured: Option<(Color, Piece)>,
 }
 
 #[derive(Clone)]
@@ -110,17 +112,18 @@ pub struct ChessGame {
     character_emotion: String,
     reaction_intensity: String,
     resigned: Option<Color>,
-    seed: u64,
 }
 
-const START_COUNTS: [(Piece, u8); 6] = [
-    (Piece::Pawn, 8),
-    (Piece::Knight, 2),
-    (Piece::Bishop, 2),
-    (Piece::Rook, 2),
-    (Piece::Queen, 1),
-    (Piece::King, 1),
-];
+/// Position identity used for repetition detection: piece placement, side to
+/// move, castling rights and the en passant square, without the clocks.
+fn position_key(board: &Board) -> String {
+    board
+        .to_string()
+        .split_whitespace()
+        .take(4)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 pub fn color_name(color: Color) -> &'static str {
     match color {
@@ -156,7 +159,7 @@ fn normalize_color(value: &str, default: Color) -> Color {
 }
 
 impl ChessGame {
-    pub fn new(character_name: String, user_color: Color, difficulty: String, seed: u64) -> Self {
+    pub fn new(character_name: String, user_color: Color, difficulty: String) -> Self {
         let character_name = if character_name.trim().is_empty() {
             "YRChat".to_string()
         } else {
@@ -174,7 +177,6 @@ impl ChessGame {
             character_emotion: "正常".to_string(),
             reaction_intensity: "subtle".to_string(),
             resigned: None,
-            seed,
         }
     }
 
@@ -221,7 +223,13 @@ impl ChessGame {
             return "resigned";
         }
         match self.board.status() {
-            GameStatus::Ongoing => "playing",
+            GameStatus::Ongoing => {
+                if self.repetition_count() >= 3 || self.insufficient_material() {
+                    "draw"
+                } else {
+                    "playing"
+                }
+            }
             GameStatus::Won => "checkmate",
             GameStatus::Drawn => {
                 if !self.has_any_legal_move() && self.board.checkers().is_empty() {
@@ -231,6 +239,38 @@ impl ChessGame {
                 }
             }
         }
+    }
+
+    /// How many times the current position has occurred, counting the current
+    /// one itself. `positions` holds every earlier position, so a count of
+    /// three means the same position has been reached three times.
+    fn repetition_count(&self) -> usize {
+        let key = position_key(&self.board);
+        self.positions
+            .iter()
+            .filter(|board| position_key(board) == key)
+            .count()
+            + 1
+    }
+
+    /// True when neither side can possibly deliver mate: no pawn, rook or
+    /// queen left, and at most one minor piece on the whole board.
+    fn insufficient_material(&self) -> bool {
+        if !self.board.pieces(Piece::Pawn).is_empty()
+            || !self.board.pieces(Piece::Rook).is_empty()
+            || !self.board.pieces(Piece::Queen).is_empty()
+        {
+            return false;
+        }
+        let minors = self.board.pieces(Piece::Knight).len() + self.board.pieces(Piece::Bishop).len();
+        minors <= 1
+    }
+
+    /// A take-back is only offered once the human has actually moved, or when
+    /// a resignation can be lifted. Otherwise a black-side player could rewind
+    /// the opening reply and stall the game on the opponent's turn.
+    fn can_undo(&self) -> bool {
+        self.resigned.is_some() || self.history.iter().any(|record| record.mover == self.user_color)
     }
 
     fn winner_color(&self) -> Option<Color> {
@@ -271,18 +311,13 @@ impl ChessGame {
             white: Vec::new(),
             black: Vec::new(),
         };
-        for (piece, start) in START_COUNTS {
-            let surviving = |color: Color| {
-                self.board
-                    .colored_pieces(color, piece)
-                    .into_iter()
-                    .count() as u8
+        for record in &self.history {
+            let Some((color, piece)) = record.captured else {
+                continue;
             };
-            for _ in surviving(Color::White)..start {
-                view.white.push(piece_letter(piece).to_string());
-            }
-            for _ in surviving(Color::Black)..start {
-                view.black.push(piece_letter(piece).to_string());
+            match color {
+                Color::White => view.white.push(piece_letter(piece).to_string()),
+                Color::Black => view.black.push(piece_letter(piece).to_string()),
             }
         }
         view
@@ -298,10 +333,18 @@ impl ChessGame {
                 format!("{}获胜：将死", self.player_label(winner))
             }
             "stalemate" => "逼和：和棋".to_string(),
-            "draw" => "和棋".to_string(),
+            "draw" => {
+                if self.repetition_count() >= 3 {
+                    "三次重复局面：和棋".to_string()
+                } else if self.insufficient_material() {
+                    "子力不足：和棋".to_string()
+                } else {
+                    "和棋".to_string()
+                }
+            }
             "resigned" => {
-                let winner = self.winner_color().unwrap_or(!to_move);
-                format!("{}认输，{}获胜", label, self.player_label(winner))
+                let loser = self.resigned.unwrap();
+                format!("{}认输，{}获胜", self.player_label(loser), self.player_label(!loser))
             }
             _ => {
                 if in_check {
@@ -378,7 +421,7 @@ impl ChessGame {
             difficulty: self.difficulty.clone(),
             ply: self.ply(),
             ai_to_move: self.is_ai_turn(),
-            can_undo: !self.history.is_empty(),
+            can_undo: self.can_undo(),
         }
     }
 
@@ -401,12 +444,30 @@ impl ChessGame {
             .ok_or_else(|| format!("非法走法：{trimmed}"))
     }
 
+    /// The piece a move removes from the board, resolved before it is played.
+    /// En passant leaves the destination square empty, so the pawn standing
+    /// beside the moving pawn is the one that falls.
+    fn captured_piece(&self, mv: CozyMove) -> Option<(Color, Piece)> {
+        if let Some(piece) = self.board.piece_on(mv.to) {
+            return self.board.color_on(mv.to).map(|color| (color, piece));
+        }
+        if self.board.piece_on(mv.from) != Some(Piece::Pawn) || mv.from.file() == mv.to.file() {
+            return None;
+        }
+        let square = Square::new(mv.to.file(), mv.from.rank());
+        if self.board.piece_on(square) == Some(Piece::Pawn) {
+            return Some((!self.board.side_to_move(), Piece::Pawn));
+        }
+        None
+    }
+
     fn record_and_play(&mut self, mv: CozyMove) {
         let mover = self.board.side_to_move();
         let san = display_san_move(&self.board, mv).to_string();
         let uci = display_uci_move(&self.board, mv).to_string();
         let from = uci.chars().take(2).collect::<String>();
         let to = uci.chars().skip(2).take(2).collect::<String>();
+        let captured = self.captured_piece(mv);
         self.positions.push(self.board.clone());
         self.board.play(mv);
         let ply = self.history.len() as u32 + 1;
@@ -417,6 +478,7 @@ impl ChessGame {
             to: to.clone(),
             ply,
             mover,
+            captured,
         });
         self.last_move = Some(LastMoveView { from, to });
         // A fresh move invalidates the previous turn's banter.
@@ -441,42 +503,12 @@ impl ChessGame {
 
     pub fn play_ai(&mut self, raw: &str) -> Result<String, String> {
         if !self.is_ai_turn() {
-            return Err("[state_conflict] 现在不是 AI 的回合".to_string());
+            return Err("[state_conflict] 现在不是对手的回合".to_string());
         }
-        let mv = match self.resolve_move(raw) {
-            Ok(mv) => mv,
-            Err(_) => self.fallback_ai_move(),
-        };
+        let mv = self.resolve_move(raw)?;
         let san = display_san_move(&self.board, mv).to_string();
         self.record_and_play(mv);
         Ok(san)
-    }
-
-    /// Last-resort reply used only when the model's output cannot be parsed
-    /// into a legal move. It keeps the game alive without pretending to be the
-    /// model's decision: captures first, then a deterministic pick seeded by
-    /// the game. The normal path always uses the model's chosen move.
-    fn fallback_ai_move(&self) -> CozyMove {
-        let legal = self.legal_moves();
-        let ai = self.ai_color();
-        let mut captures = legal
-            .iter()
-            .filter(|candidate| {
-                let captured = self.board.piece_on(candidate.mv.to);
-                let en_passant = self.board.piece_on(candidate.mv.from) == Some(Piece::Pawn)
-                    && candidate.mv.from.file() != candidate.mv.to.file()
-                    && captured.is_none();
-                (captured.is_some() && captured != Some(Piece::King)) || en_passant
-            })
-            .collect::<Vec<_>>();
-        if !captures.is_empty() {
-            let index = (self.seed ^ self.ply() as u64) as usize % captures.len();
-            return captures.remove(index).mv;
-        }
-        let index = (self.seed.wrapping_mul(6364136223846793005).wrapping_add(self.ply() as u64)
-            ^ ai as u64) as usize
-            % legal.len();
-        legal[index].mv
     }
 
     pub fn resign(&mut self) -> Result<(), String> {
@@ -488,7 +520,7 @@ impl ChessGame {
     }
 
     pub fn undo(&mut self) -> Result<(), String> {
-        if self.history.is_empty() && self.resigned.is_none() {
+        if !self.can_undo() {
             return Err("没有可以撤销的走法".to_string());
         }
         // A resignation is simply lifted; a normal undo rewinds at least the
@@ -564,7 +596,7 @@ impl ChessGame {
             side = color_zh(side),
             fen = self.board,
             last = last,
-            sans = if sans.is_empty() { "（尚未落子）".to_string() } else { sans },
+            sans = if sans.is_empty() { "尚未落子".to_string() } else { sans },
             outcome = outcome,
             diagram = self.ascii_board(),
         )
@@ -597,11 +629,11 @@ impl ChessGame {
     pub fn legal_moves_text(&self) -> String {
         let moves = self.legal_moves();
         if moves.is_empty() {
-            return "（无合法着法）".to_string();
+            return "无合法着法".to_string();
         }
         moves
             .into_iter()
-            .map(|mv| if mv.san == mv.uci { mv.uci } else { format!("{} ({})", mv.uci, mv.san) })
+            .map(|mv| if mv.san == mv.uci { mv.uci } else { format!("{} {}", mv.uci, mv.san) })
             .collect::<Vec<_>>()
             .join("、")
     }
@@ -624,7 +656,7 @@ impl ChessGame {
     pub fn position_brief(&self) -> String {
         let in_check = !self.board.checkers().is_empty();
         format!(
-            "当前轮到{side}方（{side_en}）走棋。\nFEN：{fen}\n{diagram}是否被将军：{check}\n最近一步：{last}\n你的合法着法（只能从中选择一步）：\n{legal}",
+            "当前轮到{side}方走棋，英文记号 {side_en}。\nFEN：{fen}\n{diagram}是否被将军：{check}\n最近一步：{last}\n你的合法着法，只能从中选择一步：\n{legal}",
             side = color_zh(self.side_to_move()),
             side_en = color_name(self.side_to_move()),
             fen = self.board,
@@ -642,7 +674,7 @@ impl ChessGame {
     /// Human-readable move sequence for the commentary model.
     pub fn move_sequence(&self) -> String {
         if self.history.is_empty() {
-            return "（尚未落子）".to_string();
+            return "尚未落子".to_string();
         }
         let mut out = String::new();
         for record in &self.history {
@@ -680,7 +712,7 @@ mod tests {
     use super::*;
 
     fn fresh() -> ChessGame {
-        ChessGame::new("ATRI".to_string(), Color::White, "club".to_string(), 7)
+        ChessGame::new("ATRI".to_string(), Color::White, "club".to_string())
     }
 
     #[test]
@@ -734,22 +766,24 @@ mod tests {
     }
 
     #[test]
-    fn ai_accepts_san_and_uci_and_falls_back_on_garbage() {
+    fn ai_rejects_garbage_without_touching_the_board() {
         let mut game = fresh();
         game.play_user("e2e4", Some(0)).unwrap();
         assert_eq!(game.play_ai("e7e5").unwrap(), "e5");
 
-        let mut game = fresh();
-        game.play_user("e2e4", Some(0)).unwrap();
-        // Garbage still produces a legal reply so the game does not stall.
-        let san = game.play_ai("this is not a move").unwrap();
-        assert!(!san.is_empty());
-        assert_eq!(game.snapshot().moves.len(), 2);
+        // Garbage is rejected outright: no fallback reply may touch the board.
+        let mut game = ChessGame::new("ATRI".to_string(), Color::Black, "club".to_string());
+        game.play_ai("e2e4").unwrap();
+        game.play_user("e7e5", Some(1)).unwrap();
+        assert!(game.play_ai("this is not a move").is_err());
+        let snapshot = game.snapshot();
+        assert_eq!(snapshot.moves.len(), 2);
+        assert_eq!(snapshot.turn, "white");
     }
 
     #[test]
     fn promotion_is_a_legal_uci_with_five_chars() {
-        let mut game = ChessGame::new("ATRI".to_string(), Color::White, "club".to_string(), 1);
+        let mut game = ChessGame::new("ATRI".to_string(), Color::White, "club".to_string());
         game.board = "8/P7/8/8/8/8/8/k6K w - - 0 1".parse().unwrap();
         let promotions = game
             .snapshot()
@@ -764,7 +798,7 @@ mod tests {
 
     #[test]
     fn castling_is_recognised_by_standard_uci() {
-        let mut game = ChessGame::new("ATRI".to_string(), Color::White, "club".to_string(), 1);
+        let mut game = ChessGame::new("ATRI".to_string(), Color::White, "club".to_string());
         game.board = "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1".parse().unwrap();
         game.play_user("e1g1", Some(0)).unwrap();
         assert_eq!(game.snapshot().moves.last().unwrap().san, "O-O");
@@ -773,7 +807,7 @@ mod tests {
     #[test]
     fn checkmate_status_reports_the_winner() {
         // Fool's mate: white has just been checkmated.
-        let mut game = ChessGame::new("ATRI".to_string(), Color::White, "club".to_string(), 1);
+        let mut game = ChessGame::new("ATRI".to_string(), Color::White, "club".to_string());
         for mv in ["f2f3", "e7e5", "g2g4", "d8h4"] {
             if game.side_to_move() == Color::White {
                 game.play_user(mv, None).unwrap();
@@ -819,6 +853,62 @@ mod tests {
         game.play_user("e4d5", Some(2)).unwrap();
         let captured = game.snapshot().captured;
         assert_eq!(captured.black, vec!["P".to_string()]);
+    }
+
+    #[test]
+    fn captured_pieces_track_a_promotion_capture() {
+        let mut game = ChessGame::new("ATRI".to_string(), Color::White, "club".to_string());
+        game.board = "1r6/P7/8/8/8/8/8/k6K w - - 0 1".parse().unwrap();
+        game.play_user("a7b8q", Some(0)).unwrap();
+        let captured = game.snapshot().captured;
+        assert_eq!(captured.black, vec!["R".to_string()]);
+        assert!(captured.white.is_empty());
+    }
+
+    #[test]
+    fn threefold_repetition_is_a_draw() {
+        let mut game = fresh();
+        let cycle = ["g1f3", "g8f6", "f3g1", "f6g8"];
+        for uci in cycle {
+            if game.side_to_move() == Color::White {
+                game.play_user(uci, None).unwrap();
+            } else {
+                game.play_ai(uci).unwrap();
+            }
+        }
+        // One cycle back to the start: the position has been reached twice.
+        assert_eq!(game.repetition_count(), 2);
+        assert_eq!(game.snapshot().status, "playing");
+        for uci in cycle {
+            if game.side_to_move() == Color::White {
+                game.play_user(uci, None).unwrap();
+            } else {
+                game.play_ai(uci).unwrap();
+            }
+        }
+        // A second cycle: the position has been reached three times.
+        assert_eq!(game.repetition_count(), 3);
+        let snapshot = game.snapshot();
+        assert_eq!(snapshot.status, "draw");
+        assert!(snapshot.message.contains("三次重复局面"));
+    }
+
+    #[test]
+    fn insufficient_material_is_a_draw() {
+        let mut game = ChessGame::new("ATRI".to_string(), Color::White, "club".to_string());
+        game.board = "k7/8/8/8/8/8/8/7K w - - 0 1".parse().unwrap();
+        assert!(game.insufficient_material());
+        let snapshot = game.snapshot();
+        assert_eq!(snapshot.status, "draw");
+        assert!(snapshot.message.contains("子力不足"));
+    }
+
+    #[test]
+    fn black_user_cannot_undo_before_their_own_move() {
+        let mut game = ChessGame::new("ATRI".to_string(), Color::Black, "club".to_string());
+        game.play_ai("e2e4").unwrap();
+        assert!(!game.snapshot().can_undo);
+        assert!(game.undo().is_err());
     }
 
     #[test]
